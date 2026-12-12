@@ -9,7 +9,6 @@ import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
-import java.awt.Image;
 import java.awt.Polygon;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
@@ -59,7 +58,13 @@ public final class MapPanel extends JPanel {
     private static final Color SEA = new Color(0x1B3A57);
 
     private Game game;
-    private BufferedImage political, terrain;
+    private MapRenderer.PoliticalLayer political;
+    private BufferedImage terrain;
+    /** Bumped whenever the political image changes; part of the base layer cache key. */
+    private int mapVersion;
+    /** Map, fog and sea crossings rendered for the current view; only rebuilt when the view or the map changes. */
+    private BufferedImage baseLayer, scaledMap, foggedMap;
+    private Object baseKey, scaledKey, foggedKey;
     private double zoom = 1, offX, offY;
     private Mode mode = Mode.POLITICAL;
     private Province selected, hovered;
@@ -174,12 +179,15 @@ public final class MapPanel extends JPanel {
         fog = null;
         selected = hovered = null;
         setArmySelection(null);
-        political = MapRenderer.newImage();
+        political = new MapRenderer.PoliticalLayer(g.world);
         shownGroup = null;
         terrain = MapRenderer.newImage();
         MapRenderer.render(g.world, terrain, false);
-        miniTerrain = shrink(terrain);
+        miniTerrain = new BufferedImage(MINI_W, MINI_H, BufferedImage.TYPE_INT_RGB);
+        MapRenderer.shrink(terrain, miniTerrain, new Rectangle(0, 0, W, H));
         miniPolitical = null;
+        baseLayer = scaledMap = foggedMap = null;
+        baseKey = scaledKey = foggedKey = null;
         g.mapDirty = true;
         fitToView();
         selectionListener.run();
@@ -287,8 +295,12 @@ public final class MapPanel extends JPanel {
         if (game.mapDirty) {
             game.mapDirty = false;
             game.world.recomputeLabels();
-            MapRenderer.render(game.world, political, true);
-            miniPolitical = shrink(political);
+            Rectangle changed = political.update();
+            if (changed != null) {
+                if (miniPolitical == null) miniPolitical = new BufferedImage(MINI_W, MINI_H, BufferedImage.TYPE_INT_RGB);
+                MapRenderer.shrink(political.image, miniPolitical, changed);
+                mapVersion++;
+            }
         }
         if (armySel.removeIf(a -> a.dead)) {
             selectedArmy = armySel.isEmpty() ? null : armySel.iterator().next();
@@ -453,16 +465,9 @@ public final class MapPanel extends JPanel {
         super.paintComponent(g0);
         if (game == null) return;
         Graphics2D g = (Graphics2D) g0.create();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                zoom < 1 ? RenderingHints.VALUE_INTERPOLATION_BILINEAR : RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-        g.drawImage(mode == Mode.POLITICAL ? political : terrain, new AffineTransform(zoom, 0, 0, zoom, offX, offY), null);
-        if (fog != null) {
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            g.drawImage(fog, new AffineTransform(zoom * FOG_SCALE, 0, 0, zoom * FOG_SCALE, offX, offY), null);
-        }
+        g.drawImage(baseLayer(g.getTransform().getScaleX()), 0, 0, getWidth(), getHeight(), null);
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
         g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        drawFerries(g);
 
         if (hovered != null && hovered != selected) hoverHl.draw(g, game, hovered, zoom, offX, offY);
         if (selected != null) selectionHl.draw(g, game, selected, zoom, offX, offY);
@@ -483,6 +488,61 @@ public final class MapPanel extends JPanel {
             g.drawRect(x, y, w, h);
         }
         g.dispose();
+    }
+
+    /** Sea, map, fog and sea crossings at device resolution ({@code scale} is 2 on Retina screens). */
+    private BufferedImage baseLayer(double scale) {
+        int w = Math.max(1, (int) Math.ceil(getWidth() * scale)), h = Math.max(1, (int) Math.ceil(getHeight() * scale));
+        BufferedImage src = mapWithFog();
+        Object fogKey = fog == null ? 0 : fog;
+        Object key = List.of(w, h, scale, zoom, offX, offY, mode, mapVersion, fogKey);
+        if (baseLayer != null && key.equals(baseKey)) return baseLayer;
+        if (baseLayer == null || baseLayer.getWidth() != w || baseLayer.getHeight() != h) {
+            baseLayer = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        }
+        baseKey = key;
+        Graphics2D g = baseLayer.createGraphics();
+        g.setColor(SEA);
+        g.fillRect(0, 0, w, h);
+        double z = zoom * scale;
+        if (z < 1) {
+            // Bilinear downscaling is slow, so the scaled map is kept until the zoom or the map changes.
+            Object sk = List.of(z, mode, mapVersion, fogKey);
+            if (!sk.equals(scaledKey)) {
+                scaledKey = sk;
+                scaledMap = new BufferedImage(Math.max(1, (int) Math.round(W * z)), Math.max(1, (int) Math.round(H * z)),
+                        BufferedImage.TYPE_INT_RGB);
+                Graphics2D sg = scaledMap.createGraphics();
+                sg.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                sg.drawImage(src, 0, 0, scaledMap.getWidth(), scaledMap.getHeight(), null);
+                sg.dispose();
+            }
+            g.drawImage(scaledMap, (int) Math.round(offX * scale), (int) Math.round(offY * scale), null);
+        } else {
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            g.drawImage(src, new AffineTransform(z, 0, 0, z, offX * scale, offY * scale), null);
+        }
+        g.scale(scale, scale);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        drawFerries(g);
+        g.dispose();
+        return baseLayer;
+    }
+
+    /** The map of the current mode with the fog of war shadow blended in (once per fog or map change, not per frame). */
+    private BufferedImage mapWithFog() {
+        BufferedImage src = mode == Mode.POLITICAL ? political.image : terrain;
+        if (fog == null) return src;
+        Object key = List.of(mode, mapVersion, fog);
+        if (key.equals(foggedKey)) return foggedMap;
+        foggedKey = key;
+        if (foggedMap == null) foggedMap = MapRenderer.newImage();
+        Graphics2D g = foggedMap.createGraphics();
+        g.drawImage(src, 0, 0, null);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.drawImage(fog, 0, 0, W, H, null);
+        g.dispose();
+        return foggedMap;
     }
 
     /** Capitals (square) and other big cities (dot); names appear when zoomed in. */
@@ -516,14 +576,6 @@ public final class MapPanel extends JPanel {
 
     private Rectangle miniRect() {
         return new Rectangle(MINI_MARGIN, getHeight() - MINI_H - MINI_MARGIN, MINI_W, MINI_H);
-    }
-
-    private static BufferedImage shrink(BufferedImage src) {
-        BufferedImage out = new BufferedImage(MINI_W, MINI_H, BufferedImage.TYPE_INT_RGB);
-        Graphics2D g = out.createGraphics();
-        g.drawImage(src.getScaledInstance(MINI_W, MINI_H, Image.SCALE_AREA_AVERAGING), 0, 0, null);
-        g.dispose();
-        return out;
     }
 
     private void centerFromMinimap(int sx, int sy) {
@@ -651,7 +703,10 @@ public final class MapPanel extends JPanel {
         if (game.world.ferries.isEmpty()) return;
         g.setColor(new Color(255, 255, 255, 140));
         g.setStroke(new BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND, 1f, new float[] {2f, 5f}, 0f));
+        int vw = getWidth(), vh = getHeight();
         for (Province[] f : game.world.ferries) {
+            double x0 = f[0].x * zoom + offX, y0 = f[0].y * zoom + offY, x1 = f[1].x * zoom + offX, y1 = f[1].y * zoom + offY;
+            if (Math.max(x0, x1) < 0 || Math.max(y0, y1) < 0 || Math.min(x0, x1) > vw || Math.min(y0, y1) > vh) continue;
             g.drawLine((int) (f[0].x * zoom + offX), (int) (f[0].y * zoom + offY),
                     (int) (f[1].x * zoom + offX), (int) (f[1].y * zoom + offY));
         }
