@@ -49,6 +49,7 @@ public final class SelfTest {
         run("sound", SelfTest::sounds);
         run("hotseat", SelfTest::hotseat);
         run("statistics", SelfTest::statistics);
+        run("incremental map rendering", SelfTest::mapRendering);
         run("events and decisions", SelfTest::events);
         run("language files", SelfTest::languages);
         run("save and load", SelfTest::saveLoad);
@@ -662,6 +663,32 @@ public final class SelfTest {
         } finally {
             Files.deleteIfExists(file);
         }
+    }
+
+    private static void mapRendering() {
+        Game g = newGame();
+        mapgame.ui.MapRenderer.PoliticalLayer layer = new mapgame.ui.MapRenderer.PoliticalLayer(g.world);
+        check(layer.update() != null, "the first update renders the whole map");
+        check(layer.update() == null, "nothing to redraw while the map is unchanged");
+        int moved = 0;
+        for (Province p : g.world.provinces) {
+            if (!p.isLand() || p.owner == null || moved >= 6) continue;
+            for (Province q : p.neighbors) {
+                if (q.isLand() && q.owner != null && q.owner != p.owner && q.owner.provinces.size() > 1) {
+                    if (moved % 2 == 0) g.world.setOwner(q, p.owner);
+                    else q.controller = p.owner;
+                    moved++;
+                    break;
+                }
+            }
+        }
+        check(moved > 0, "test setup found border provinces");
+        check(layer.update() != null, "an ownership change is redrawn");
+        java.awt.image.BufferedImage full = mapgame.ui.MapRenderer.newImage();
+        mapgame.ui.MapRenderer.render(g.world, full, true);
+        int[] a = ((java.awt.image.DataBufferInt) full.getRaster().getDataBuffer()).getData();
+        int[] b = ((java.awt.image.DataBufferInt) layer.image.getRaster().getDataBuffer()).getData();
+        check(java.util.Arrays.equals(a, b), "the partly redrawn map equals a full render");
     }
 
     private static void statistics() throws IOException {
